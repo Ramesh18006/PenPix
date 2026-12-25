@@ -184,6 +184,23 @@ def _encode_file_b64(path: str) -> str:
         return base64.b64encode(f.read()).decode("ascii")
 
 
+def _make_jpeg_thumbnail_b64(image_path: str, max_size=(360, 360), quality: int = 72) -> str:
+    """Create a compact JPEG thumbnail encoded as base64 for DB persistence when PNG rendering is unavailable."""
+    if not image_path or not os.path.exists(image_path):
+        return ""
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(image_path) as im:
+            thumb = ImageOps.exif_transpose(im).convert("RGB")
+            thumb.thumbnail(max_size, Image.Resampling.LANCZOS)
+            buf = BytesIO()
+            thumb.save(buf, format="JPEG", quality=quality, optimize=True)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception as exc:
+        print(f"[WARN] Could not build JPEG thumbnail fallback: {exc}")
+        return ""
+
+
 def _restore_session_from_db(session_id: str, proj: dict = None) -> bool:
     """
     If local session files were wiped (e.g. after cloud redeploy/restart),
@@ -213,12 +230,20 @@ def _restore_session_from_db(session_id: str, proj: dict = None) -> bool:
         f.write(det_raw)
 
     if ui_b64:
-        with open(sess_dir / "ui_design.png", "wb") as f:
-            f.write(base64.b64decode(ui_b64))
+        raw = base64.b64decode(ui_b64)
+        # Keep rendered PNG separate from JPEG fallback thumbnails so has_ui_design stays accurate
+        if raw.startswith(b"\xff\xd8\xff"):
+            with open(sess_dir / "annotated.jpg", "wb") as f:
+                f.write(raw)
+        else:
+            with open(sess_dir / "ui_design.png", "wb") as f:
+                f.write(raw)
 
+    saved_name = proj.get("name") or "PenPix Sketch"
     meta = {
         "session_id": session_id,
-        "original_name": proj.get("name", "PenPix Sketch").replace("Sketch — ", ""),
+        "project_name": saved_name,
+        "original_name": saved_name.replace("Sketch — ", ""),
         "created_at": str(proj.get("created_at", "")),
         "ocr_mode": "auto",
         "status": "done",
@@ -445,8 +470,16 @@ def analyze_run():
             "html_code": html_code,
         }
 
+        # Infer short AI topic + DDMMYYYY project name (e.g. coffee25122026)
+        project_name = pipeline.infer_project_name(
+            html_code,
+            detections_with_text,
+            fallback=meta.get("original_name", "sketch"),
+        )
+
         # Update metadata
         meta["status"]          = "done"
+        meta["project_name"]    = project_name
         meta["annotated_path"]  = annotated_dest
         meta["html_path"]       = html_dest
         meta["ui_design_path"]  = ui_design_dest if has_ui_design else ""
@@ -459,8 +492,14 @@ def analyze_run():
         # Save past record to Neon PostgreSQL (or local SQLite fallback)
         user_id = session.get("user_id")
         if user_id:
-            project_name = f"Sketch — {meta['original_name']}"
-            ui_design_b64 = _encode_file_b64(ui_design_dest) if has_ui_design else ""
+            ui_design_b64 = (
+                _encode_file_b64(ui_design_dest)
+                if has_ui_design
+                else (
+                    _make_jpeg_thumbnail_b64(annotated_dest)
+                    or _make_jpeg_thumbnail_b64(sketch_path)
+                )
+            )
             penpix_db.save_project(
                 user_id         = user_id,
                 session_id      = sid,
@@ -541,9 +580,15 @@ def results(session_id):
         with open(code_file, encoding="utf-8") as f:
             html_code = f.read()
 
-    # Build a friendly project name from the original filename
+    # Use AI-inferred project name when available, falling back to saved DB name or stem
     original = meta.get("original_name", "sketch")
-    project_name = Path(original).stem.replace("_", " ").replace("-", " ").title()
+    project_name = meta.get("project_name", "").strip()
+    if not project_name and session.get("user_id"):
+        saved_proj = penpix_db.get_project_by_session(session_id, user_id=session.get("user_id"))
+        if saved_proj and saved_proj.get("name"):
+            project_name = saved_proj["name"]
+    if not project_name:
+        project_name = Path(original).stem.replace("_", " ").replace("-", " ").title()
     has_ui_design = (sess_dir / "ui_design.png").exists()
 
     return render_template(
@@ -623,7 +668,8 @@ def project_image(project_id):
         return send_file(proj["preview_path"], mimetype=mime)
     if proj.get("ui_design_b64"):
         raw = base64.b64decode(proj["ui_design_b64"])
-        return send_file(BytesIO(raw), mimetype="image/png")
+        mime = "image/jpeg" if raw.startswith(b"\xff\xd8\xff") else "image/png"
+        return send_file(BytesIO(raw), mimetype=mime)
     return "Image not found", 404
 
 
@@ -702,11 +748,19 @@ def regenerate(session_id):
         with open(sess_dir / "detections.json", "w", encoding="utf-8") as f:
             f.write(det_json_str)
 
+        ui_design_b64 = (
+            _encode_file_b64(ui_design_dest)
+            if has_ui_design
+            else (
+                _make_jpeg_thumbnail_b64(meta.get("annotated_path", ""))
+                or _make_jpeg_thumbnail_b64(meta.get("sketch_path", ""))
+            )
+        )
         penpix_db.update_project_by_session(
             session_id      = session_id,
             html_code       = html_code,
             detections_json = det_json_str,
-            ui_design_b64   = _encode_file_b64(ui_design_dest) if has_ui_design else "",
+            ui_design_b64   = ui_design_b64,
         )
 
         return redirect(url_for("results", session_id=session_id))

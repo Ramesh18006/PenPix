@@ -25,7 +25,9 @@ import json
 import html
 import types
 import argparse
+import importlib
 import importlib.util
+from datetime import datetime
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from dotenv import load_dotenv
@@ -71,12 +73,12 @@ def get_easyocr_reader():
     global _EASYOCR_READER
     if _EASYOCR_READER is None:
         try:
-            import skimage.io  # noqa: F401
+            importlib.import_module("skimage.io")
         except ImportError:
             skimage_mod = types.ModuleType("skimage")
             io_mod = types.ModuleType("skimage.io")
-            io_mod.imread = lambda path: np.array(Image.open(path).convert("RGB"))
-            skimage_mod.io = io_mod
+            setattr(io_mod, "imread", lambda path: np.array(Image.open(path).convert("RGB")))
+            setattr(skimage_mod, "io", io_mod)
             sys.modules.setdefault("skimage", skimage_mod)
             sys.modules.setdefault("skimage.io", io_mod)
 
@@ -296,7 +298,9 @@ def _generate_with_flash_fallback(client, contents, config=None):
             if any(code in err_str for code in ("404", "NOT_FOUND", "503", "UNAVAILABLE", "504", "DEADLINE_EXCEEDED", "429", "timed out", "Timeout")):
                 continue
             raise
-    raise last_exc
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No Gemini fallback models configured or available.")
 
 
 def _boxes_overlap(box_a, box_b, thresh=0.35):
@@ -709,6 +713,137 @@ RULES:
     except Exception as exc:
         fallback = _build_deterministic_html(components)
         return fallback, f"Used local HTML fallback (Gemini error: {exc})."
+
+
+_GENERIC_TOPIC_WORDS = {
+    "the", "and", "for", "your", "with", "from", "this", "that", "are", "was",
+    "you", "our", "can", "will", "has", "have", "not", "but", "all", "any",
+    "into", "onto", "here", "there", "click", "enter", "submit", "placeholder",
+    "drawx", "generated", "penpix", "untitled", "document", "html", "body",
+    "head", "script", "style", "div", "span", "class", "href", "src", "alt",
+    "text", "heading", "image", "card", "button", "input", "sketch", "upload",
+    "ui", "page", "app", "website", "web", "site", "design", "none", "null",
+    "select", "home", "more", "view", "new", "open", "close", "save", "cancel",
+    "delete", "edit", "add", "create", "send", "get", "started", "learn",
+    "welcome", "lorem", "ipsum", "dolor", "amet", "section", "main", "header",
+    "footer", "sidebar", "nav", "navbar", "content", "container", "form",
+}
+
+_TOPIC_SYNONYMS = {
+    "espresso": "coffee",
+    "latte": "coffee",
+    "cappuccino": "coffee",
+    "barista": "coffee",
+    "cafe": "coffee",
+    "signin": "login",
+    "signup": "register",
+    "ecommerce": "shop",
+    "checkout": "shop",
+    "cart": "shop",
+    "storefront": "shop",
+    "todo": "tasks",
+    "kanban": "tasks",
+}
+
+
+def _clean_topic_slug(raw_text: str) -> str:
+    """Normalizes a candidate topic string into a short lowercase alphanumeric slug."""
+    cleaned = re.sub(r"[^a-z0-9]", "", (raw_text or "").lower())
+    return cleaned[:18]
+
+
+def _infer_topic_locally(html_code: str, components=None, fallback: str = "sketch") -> str:
+    """Deterministically infers a short lowercase topic word from HTML and components."""
+    weighted_chunks = []
+
+    if html_code:
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", html_code, flags=re.IGNORECASE | re.DOTALL)
+        if title_match:
+            weighted_chunks.append((html.unescape(title_match.group(1)), 3))
+
+        for tag in ("h1", "h2", "h3"):
+            for m in re.finditer(rf"<{tag}[^>]*>(.*?)</{tag}>", html_code, flags=re.IGNORECASE | re.DOTALL):
+                text_only = re.sub(r"<[^>]+>", " ", m.group(1))
+                weighted_chunks.append((html.unescape(text_only), 3))
+
+    if components:
+        for comp in components:
+            txt = str(comp.get("text", "")).strip()
+            if txt:
+                weighted_chunks.append((txt, 2))
+
+    if html_code:
+        stripped = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html_code, flags=re.IGNORECASE | re.DOTALL)
+        stripped = re.sub(r"<[^>]+>", " ", stripped)
+        weighted_chunks.append((html.unescape(stripped), 1))
+
+    scores = {}
+    first_order = {}
+    idx = 0
+    for chunk, weight in weighted_chunks:
+        for word in re.findall(r"[A-Za-z][A-Za-z0-9]{1,24}", chunk):
+            w = word.lower()
+            if w in _GENERIC_TOPIC_WORDS:
+                continue
+            mapped = _TOPIC_SYNONYMS.get(w, w)
+            slug = _clean_topic_slug(mapped)
+            if not slug or slug in _GENERIC_TOPIC_WORDS:
+                continue
+            bonus = 2 if w in _TOPIC_SYNONYMS or slug in _TOPIC_SYNONYMS.values() else 0
+            scores[slug] = scores.get(slug, 0) + weight + bonus
+            if slug not in first_order:
+                first_order[slug] = idx
+                idx += 1
+
+    if scores:
+        return max(scores.keys(), key=lambda k: (scores[k], -first_order[k]))
+
+    fb_stem = os.path.splitext(os.path.basename(fallback or "sketch"))[0]
+    fb_slug = _clean_topic_slug(fb_stem)
+    return fb_slug or "sketch"
+
+
+def infer_project_name(html_code: str, components=None, fallback: str = "sketch", now: datetime = None) -> str:
+    """
+    Infers a short lowercase topic name from the generated HTML/components and
+    appends today's DDMMYYYY date (e.g. 'coffee25122026').
+    """
+    date_str = (now or datetime.now()).strftime("%d%m%Y")
+    topic = ""
+
+    client = get_gemini_client()
+    if client is not None and (html_code or components):
+        comp_labels = [
+            f"{c.get('type', '')}: {c.get('text', '')}".strip()
+            for c in (components or [])[:20]
+            if c.get("text")
+        ]
+        snippet = (html_code or "")[:2500]
+        prompt = (
+            "Infer ONE short single lowercase topic word (letters/digits only, 3-14 chars, "
+            "no spaces or punctuation, e.g. coffee, login, portfolio, dashboard, shop, notes, "
+            "fitness, travel, music) that best describes this UI.\n"
+            f"Components: {json.dumps(comp_labels)}\n"
+            f"HTML snippet:\n{snippet}\n"
+            'Return ONLY JSON: {"topic": "coffee"}'
+        )
+        try:
+            resp = _generate_with_flash_fallback(
+                client,
+                contents=[prompt],
+                config={"response_mime_type": "application/json"},
+            )
+            parsed = json.loads(_strip_code_fences(resp.text))
+            candidate = _clean_topic_slug(str(parsed.get("topic", "")))
+            if candidate and candidate not in _GENERIC_TOPIC_WORDS:
+                topic = candidate
+        except Exception:
+            topic = ""
+
+    if not topic:
+        topic = _infer_topic_locally(html_code, components=components, fallback=fallback)
+
+    return f"{topic}{date_str}"
 
 
 def main():

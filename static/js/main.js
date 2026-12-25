@@ -1,7 +1,8 @@
 /* ============================================================
    PenPix — main.js
-   Handles: upload preview, drag-drop, cancel upload,
-            sidebar project search, and copy code.
+   Handles: responsive sidebar drawer, upload preview, drag-drop,
+            device-aware mobile camera crop/rotate editor,
+            cancel upload, sidebar project search, and copy code.
    ============================================================ */
 
 /* ---- Helper: Show a toast notification ---- */
@@ -57,7 +58,78 @@ function initProjectSearch() {
   });
 }
 
-/* ---- Image Upload Preview + Cancel Button ---- */
+/* ---- Responsive Slide-Out Sidebar Drawer (Mobile) ---- */
+function initSidebarDrawer() {
+  const sidebar   = document.getElementById('app-sidebar');
+  const toggleBtn = document.getElementById('sidebar-toggle-btn');
+  const closeBtn  = document.getElementById('sidebar-close-btn');
+  const backdrop  = document.getElementById('sidebar-backdrop');
+
+  if (!sidebar || !toggleBtn || !backdrop) return;
+
+  function openDrawer() {
+    sidebar.classList.add('open');
+    backdrop.classList.add('active');
+    backdrop.setAttribute('aria-hidden', 'false');
+    toggleBtn.setAttribute('aria-expanded', 'true');
+  }
+
+  function closeDrawer() {
+    sidebar.classList.remove('open');
+    backdrop.classList.remove('active');
+    backdrop.setAttribute('aria-hidden', 'true');
+    toggleBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  toggleBtn.addEventListener('click', () => {
+    if (sidebar.classList.contains('open')) {
+      closeDrawer();
+    } else {
+      openDrawer();
+    }
+  });
+
+  if (closeBtn) {
+    closeBtn.addEventListener('click', closeDrawer);
+  }
+
+  backdrop.addEventListener('click', closeDrawer);
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && sidebar.classList.contains('open')) {
+      closeDrawer();
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    if (window.innerWidth > 760 && sidebar.classList.contains('open')) {
+      closeDrawer();
+    }
+  });
+
+  sidebar.querySelectorAll('.project-item, .new-chat-btn, .logo-link').forEach((link) => {
+    link.addEventListener('click', () => {
+      if (window.innerWidth <= 760) {
+        closeDrawer();
+      }
+    });
+  });
+}
+
+/* ---- Detect mobile/tablet device vs desktop PC ---- */
+function isMobileDevice() {
+  const ua = navigator.userAgent || '';
+  const mobileUA = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua);
+  const ipadOS = navigator.maxTouchPoints > 1 && /Macintosh/i.test(ua);
+  const coarseSmall = window.matchMedia &&
+    window.matchMedia('(pointer: coarse)').matches &&
+    window.innerWidth <= 1024;
+  return mobileUA || ipadOS || coarseSmall;
+}
+
+/* ---- Image Upload Preview + Cancel Button + Mobile Camera Crop/Rotate ---- */
+let pendingEditedFile = null;
+
 function initUploadZone() {
   const zone      = document.getElementById('upload-zone');
   const input     = document.getElementById('sketch-input');
@@ -70,9 +142,45 @@ function initUploadZone() {
 
   const defaultLabel = 'Drop your sketch here, or click to browse';
 
+  function assignFileToInput(file) {
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      input.files = dt.files;
+      pendingEditedFile = null;
+    } catch (_) {
+      pendingEditedFile = file;
+    }
+  }
+
+  function showPreview(file) {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      preview.src = e.target.result;
+      preview.style.display = 'block';
+      if (label) label.textContent = file.name;
+      if (btn) btn.disabled = false;
+      if (cancelBtn) cancelBtn.style.display = 'inline-flex';
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function resetSelection() {
+    input.value = '';
+    pendingEditedFile = null;
+    preview.src = '';
+    preview.style.display = 'none';
+    if (label) label.textContent = defaultLabel;
+    if (btn) btn.disabled = true;
+    if (cancelBtn) cancelBtn.style.display = 'none';
+  }
+
   input.addEventListener('change', () => {
     const file = input.files[0];
-    if (file) showPreview(file);
+    if (file) {
+      pendingEditedFile = null;
+      showPreview(file);
+    }
   });
 
   zone.addEventListener('dragover', (e) => {
@@ -89,34 +197,343 @@ function initUploadZone() {
     zone.classList.remove('drag-over');
     const file = e.dataTransfer.files[0];
     if (file && file.type.startsWith('image/')) {
-      const dt = new DataTransfer();
-      dt.items.add(file);
-      input.files = dt.files;
+      assignFileToInput(file);
       showPreview(file);
     }
   });
 
   if (cancelBtn) {
-    cancelBtn.addEventListener('click', () => {
-      input.value = '';
-      preview.src = '';
-      preview.style.display = 'none';
-      if (label) label.textContent = defaultLabel;
-      if (btn) btn.disabled = true;
-      cancelBtn.style.display = 'none';
+    cancelBtn.addEventListener('click', resetSelection);
+  }
+
+  initMobileCameraEditor({
+    onUsePhoto(editedFile) {
+      assignFileToInput(editedFile);
+      showPreview(editedFile);
+    },
+  });
+}
+
+function initMobileCameraEditor({ onUsePhoto }) {
+  const cameraRow    = document.getElementById('mobile-camera-row');
+  const cameraBtn    = document.getElementById('camera-capture-btn');
+  const cameraInput  = document.getElementById('camera-input');
+  const modal        = document.getElementById('photo-editor-modal');
+  const canvas       = document.getElementById('editor-canvas');
+  const rotateLeft   = document.getElementById('rotate-left-btn');
+  const rotateRight  = document.getElementById('rotate-right-btn');
+  const resetCropBtn = document.getElementById('reset-crop-btn');
+  const retakeBtn    = document.getElementById('retake-photo-btn');
+  const usePhotoBtn  = document.getElementById('use-photo-btn');
+  const cancelBtn    = document.getElementById('editor-cancel-btn');
+
+  if (!cameraRow || !cameraBtn || !cameraInput || !modal || !canvas) return;
+
+  // On desktop/computer, keep drag-and-drop and file picker only (never ask for camera access)
+  if (!isMobileDevice()) {
+    cameraRow.style.display = 'none';
+    return;
+  }
+
+  cameraRow.style.display = 'flex';
+
+  const ctx = canvas.getContext('2d');
+  let sourceImg = null;
+  let rotation = 0; // 0, 90, 180, 270
+  let rotWidth = 0;
+  let rotHeight = 0;
+  let scale = 1;
+  let crop = { x: 0, y: 0, w: 0, h: 0 };
+  let dragMode = null; // 'move' | 'nw' | 'ne' | 'sw' | 'se'
+  let dragStart = { x: 0, y: 0 };
+  let cropStart = null;
+
+  function rotatedDimensions() {
+    if (!sourceImg) return { w: 0, h: 0 };
+    if (rotation === 90 || rotation === 270) {
+      return { w: sourceImg.naturalHeight, h: sourceImg.naturalWidth };
+    }
+    return { w: sourceImg.naturalWidth, h: sourceImg.naturalHeight };
+  }
+
+  function resetCrop() {
+    const dims = rotatedDimensions();
+    rotWidth = dims.w;
+    rotHeight = dims.h;
+    crop = { x: 0, y: 0, w: rotWidth, h: rotHeight };
+  }
+
+  function drawRotatedToCanvas(targetCtx, targetW, targetH, deg) {
+    targetCtx.save();
+    targetCtx.translate(targetW / 2, targetH / 2);
+    targetCtx.rotate((deg * Math.PI) / 180);
+    const drawW = (deg === 90 || deg === 270) ? targetH : targetW;
+    const drawH = (deg === 90 || deg === 270) ? targetW : targetH;
+    targetCtx.drawImage(sourceImg, -drawW / 2, -drawH / 2, drawW, drawH);
+    targetCtx.restore();
+  }
+
+  function renderEditor() {
+    if (!sourceImg) return;
+    const dims = rotatedDimensions();
+    rotWidth = dims.w;
+    rotHeight = dims.h;
+
+    const maxW = Math.min(460, Math.max(260, window.innerWidth - 64));
+    const maxH = Math.min(380, Math.max(200, Math.floor(window.innerHeight * 0.45)));
+    scale = Math.min(maxW / rotWidth, maxH / rotHeight, 1);
+
+    const cw = Math.max(1, Math.round(rotWidth * scale));
+    const ch = Math.max(1, Math.round(rotHeight * scale));
+    canvas.width = cw;
+    canvas.height = ch;
+
+    ctx.clearRect(0, 0, cw, ch);
+    drawRotatedToCanvas(ctx, cw, ch, rotation);
+
+    const cx = crop.x * scale;
+    const cy = crop.y * scale;
+    const cwidth = crop.w * scale;
+    const cheight = crop.h * scale;
+
+    // Darken outside crop box
+    ctx.save();
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.56)';
+    ctx.fillRect(0, 0, cw, cy);
+    ctx.fillRect(0, cy + cheight, cw, ch - (cy + cheight));
+    ctx.fillRect(0, cy, cx, cheight);
+    ctx.fillRect(cx + cwidth, cy, cw - (cx + cwidth), cheight);
+    ctx.restore();
+
+    // Crop border
+    ctx.save();
+    ctx.strokeStyle = '#e26736';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(cx + 1, cy + 1, Math.max(1, cwidth - 2), Math.max(1, cheight - 2));
+
+    // Subtle 3x3 guide lines
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i <= 2; i++) {
+      const gx = cx + (cwidth * i) / 3;
+      const gy = cy + (cheight * i) / 3;
+      ctx.beginPath();
+      ctx.moveTo(gx, cy);
+      ctx.lineTo(gx, cy + cheight);
+      ctx.moveTo(cx, gy);
+      ctx.lineTo(cx + cwidth, gy);
+      ctx.stroke();
+    }
+
+    // Corner handles
+    const hs = 12;
+    const corners = [
+      [cx, cy],
+      [cx + cwidth, cy],
+      [cx, cy + cheight],
+      [cx + cwidth, cy + cheight],
+    ];
+    ctx.fillStyle = '#e26736';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.5;
+    corners.forEach(([hx, hy]) => {
+      const rx = Math.max(0, Math.min(cw - hs, hx - hs / 2));
+      const ry = Math.max(0, Math.min(ch - hs, hy - hs / 2));
+      ctx.fillRect(rx, ry, hs, hs);
+      ctx.strokeRect(rx, ry, hs, hs);
+    });
+    ctx.restore();
+  }
+
+  function pointerToImageCoords(e) {
+    const rect = canvas.getBoundingClientRect();
+    const px = ((e.clientX - rect.left) / Math.max(1, rect.width)) * rotWidth;
+    const py = ((e.clientY - rect.top) / Math.max(1, rect.height)) * rotHeight;
+    return {
+      x: Math.max(0, Math.min(rotWidth, px)),
+      y: Math.max(0, Math.min(rotHeight, py)),
+    };
+  }
+
+  function detectHit(pt) {
+    const tol = Math.max(22 / scale, 24);
+    const left = crop.x;
+    const right = crop.x + crop.w;
+    const top = crop.y;
+    const bottom = crop.y + crop.h;
+
+    if (Math.abs(pt.x - left) <= tol && Math.abs(pt.y - top) <= tol) return 'nw';
+    if (Math.abs(pt.x - right) <= tol && Math.abs(pt.y - top) <= tol) return 'ne';
+    if (Math.abs(pt.x - left) <= tol && Math.abs(pt.y - bottom) <= tol) return 'sw';
+    if (Math.abs(pt.x - right) <= tol && Math.abs(pt.y - bottom) <= tol) return 'se';
+    if (pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom) return 'move';
+    return null;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (!sourceImg) return;
+    const pt = pointerToImageCoords(e);
+    const mode = detectHit(pt);
+    if (!mode) return;
+    dragMode = mode;
+    dragStart = pt;
+    cropStart = { ...crop };
+    canvas.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!dragMode || !cropStart) return;
+    const pt = pointerToImageCoords(e);
+    const dx = pt.x - dragStart.x;
+    const dy = pt.y - dragStart.y;
+    const minSize = Math.min(60, Math.max(24, Math.min(rotWidth, rotHeight) * 0.15));
+
+    if (dragMode === 'move') {
+      crop.x = Math.max(0, Math.min(rotWidth - cropStart.w, cropStart.x + dx));
+      crop.y = Math.max(0, Math.min(rotHeight - cropStart.h, cropStart.y + dy));
+    } else {
+      let x1 = cropStart.x;
+      let y1 = cropStart.y;
+      let x2 = cropStart.x + cropStart.w;
+      let y2 = cropStart.y + cropStart.h;
+
+      if (dragMode.includes('w')) {
+        x1 = Math.max(0, Math.min(x2 - minSize, cropStart.x + dx));
+      }
+      if (dragMode.includes('e')) {
+        x2 = Math.min(rotWidth, Math.max(x1 + minSize, cropStart.x + cropStart.w + dx));
+      }
+      if (dragMode.includes('n')) {
+        y1 = Math.max(0, Math.min(y2 - minSize, cropStart.y + dy));
+      }
+      if (dragMode.includes('s')) {
+        y2 = Math.min(rotHeight, Math.max(y1 + minSize, cropStart.y + cropStart.h + dy));
+      }
+      crop = { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+    }
+    renderEditor();
+  });
+
+  function stopDrag() {
+    dragMode = null;
+    cropStart = null;
+  }
+
+  canvas.addEventListener('pointerup', stopDrag);
+  canvas.addEventListener('pointercancel', stopDrag);
+
+  function closeEditor() {
+    modal.hidden = true;
+    sourceImg = null;
+    stopDrag();
+  }
+
+  function openPhotoEditor(file) {
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onload = () => {
+        sourceImg = img;
+        rotation = 0;
+        resetCrop();
+        modal.hidden = false;
+        renderEditor();
+      };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  cameraBtn.addEventListener('click', () => {
+    cameraInput.value = '';
+    cameraInput.click();
+  });
+
+  cameraInput.addEventListener('change', () => {
+    const file = cameraInput.files && cameraInput.files[0];
+    if (file) {
+      openPhotoEditor(file);
+    }
+  });
+
+  if (rotateLeft) {
+    rotateLeft.addEventListener('click', () => {
+      if (!sourceImg) return;
+      rotation = (rotation + 270) % 360;
+      resetCrop();
+      renderEditor();
     });
   }
 
-  function showPreview(file) {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      preview.src = e.target.result;
-      preview.style.display = 'block';
-      if (label) label.textContent = file.name;
-      if (btn) btn.disabled = false;
-      if (cancelBtn) cancelBtn.style.display = 'inline-flex';
-    };
-    reader.readAsDataURL(file);
+  if (rotateRight) {
+    rotateRight.addEventListener('click', () => {
+      if (!sourceImg) return;
+      rotation = (rotation + 90) % 360;
+      resetCrop();
+      renderEditor();
+    });
+  }
+
+  if (resetCropBtn) {
+    resetCropBtn.addEventListener('click', () => {
+      if (!sourceImg) return;
+      resetCrop();
+      renderEditor();
+    });
+  }
+
+  if (retakeBtn) {
+    retakeBtn.addEventListener('click', () => {
+      closeEditor();
+      cameraInput.value = '';
+      cameraInput.click();
+    });
+  }
+
+  if (cancelBtn) {
+    cancelBtn.addEventListener('click', () => {
+      closeEditor();
+      cameraInput.value = '';
+    });
+  }
+
+  if (usePhotoBtn) {
+    usePhotoBtn.addEventListener('click', () => {
+      if (!sourceImg) return;
+      const rotCanvas = document.createElement('canvas');
+      rotCanvas.width = rotWidth;
+      rotCanvas.height = rotHeight;
+      const rotCtx = rotCanvas.getContext('2d');
+      drawRotatedToCanvas(rotCtx, rotWidth, rotHeight, rotation);
+
+      const sx = Math.max(0, Math.round(crop.x));
+      const sy = Math.max(0, Math.round(crop.y));
+      const sw = Math.max(1, Math.min(rotWidth - sx, Math.round(crop.w)));
+      const sh = Math.max(1, Math.min(rotHeight - sy, Math.round(crop.h)));
+
+      const maxOut = 1800;
+      const outScale = Math.min(1, maxOut / Math.max(sw, sh));
+      const outW = Math.max(1, Math.round(sw * outScale));
+      const outH = Math.max(1, Math.round(sh * outScale));
+
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = outW;
+      outCanvas.height = outH;
+      const outCtx = outCanvas.getContext('2d');
+      outCtx.drawImage(rotCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
+
+      outCanvas.toBlob((blob) => {
+        if (!blob) {
+          showToast('Could not export photo. Please try again.');
+          return;
+        }
+        const editedFile = new File([blob], 'camera_sketch.jpg', { type: 'image/jpeg' });
+        onUsePhoto(editedFile);
+        closeEditor();
+        showToast('Photo ready. Tap Create UI Design to upload.');
+      }, 'image/jpeg', 0.92);
+    });
   }
 }
 
@@ -156,21 +573,45 @@ function initSlider() {
 function initAnalyzeForm() {
   const form = document.getElementById('analyze-form');
   const btn  = document.getElementById('analyze-btn');
+  const input = document.getElementById('sketch-input');
   if (!form) return;
 
-  form.addEventListener('submit', () => {
+  form.addEventListener('submit', (e) => {
     if (btn) {
       btn.disabled = true;
       btn.textContent = 'Analyzing...';
     }
     const overlay = document.getElementById('page-overlay');
     if (overlay) overlay.classList.add('active');
+
+    // Fallback if browser prevented assigning DataTransfer to input.files
+    if (pendingEditedFile && input && (!input.files || input.files.length === 0)) {
+      e.preventDefault();
+      const fd = new FormData(form);
+      fd.set('sketch', pendingEditedFile, pendingEditedFile.name);
+      fetch(form.action, { method: 'POST', body: fd })
+        .then((res) => res.text())
+        .then((html) => {
+          document.open();
+          document.write(html);
+          document.close();
+        })
+        .catch(() => {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'Create UI Design';
+          }
+          if (overlay) overlay.classList.remove('active');
+          showToast('Upload failed. Please try again.');
+        });
+    }
   });
 }
 
 /* ---- Run everything on page load ---- */
 document.addEventListener('DOMContentLoaded', () => {
   initGridGlow();
+  initSidebarDrawer();
   initProjectSearch();
   initUploadZone();
   initCopyBtn();

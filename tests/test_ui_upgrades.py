@@ -189,9 +189,17 @@ class TestProjectNamingAndThumbnails(unittest.TestCase):
         cam_input_match = re.search(r'<input[^>]*id="camera-input"[^>]*>', home_html, re.DOTALL)
         self.assertIsNotNone(cam_input_match)
         self.assertIn('capture="environment"', cam_input_match.group(0))
+        self.assertNotIn(" hidden", cam_input_match.group(0))
 
-        # Crop/rotate editor buttons present on home page
+        # Permission modal, live camera modal, crop/rotate editor buttons present on home page
         for token in (
+            'id="mobile-permission-modal"',
+            'id="permission-allow-btn"',
+            'id="permission-deny-btn"',
+            'id="live-camera-modal"',
+            'id="camera-video"',
+            'id="camera-snap-btn"',
+            'id="native-camera-label"',
             'id="photo-editor-modal"',
             'id="editor-canvas"',
             'id="rotate-left-btn"',

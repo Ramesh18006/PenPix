@@ -119,12 +119,32 @@ function initSidebarDrawer() {
 /* ---- Detect mobile/tablet device vs desktop PC ---- */
 function isMobileDevice() {
   const ua = navigator.userAgent || '';
-  const mobileUA = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua);
+  const mobileUA = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile|Tablet/i.test(ua);
   const ipadOS = navigator.maxTouchPoints > 1 && /Macintosh/i.test(ua);
-  const coarseSmall = window.matchMedia &&
-    window.matchMedia('(pointer: coarse)').matches &&
-    window.innerWidth <= 1024;
-  return mobileUA || ipadOS || coarseSmall;
+  const uaDataMobile = Boolean(navigator.userAgentData && navigator.userAgentData.mobile);
+  const touchSmall = (
+    navigator.maxTouchPoints > 0 ||
+    (window.matchMedia && window.matchMedia('(pointer: coarse)').matches)
+  ) && window.innerWidth <= 1024;
+  return mobileUA || ipadOS || uaDataMobile || touchSmall;
+}
+
+const MOBILE_MEDIA_CONSENT_KEY = 'penpix_mobile_media_consent';
+
+function hasMobileMediaConsent() {
+  try {
+    return window.localStorage.getItem(MOBILE_MEDIA_CONSENT_KEY) === 'granted';
+  } catch (_) {
+    return false;
+  }
+}
+
+function saveMobileMediaConsent() {
+  try {
+    window.localStorage.setItem(MOBILE_MEDIA_CONSENT_KEY, 'granted');
+  } catch (_) {
+    // Ignore storage restriction errors in private browsing
+  }
 }
 
 /* ---- Image Upload Preview + Cancel Button + Mobile Camera Crop/Rotate ---- */
@@ -206,7 +226,61 @@ function initUploadZone() {
     cancelBtn.addEventListener('click', resetSelection);
   }
 
-  initMobileCameraEditor({
+  let mobileConsentGranted = hasMobileMediaConsent();
+  let pendingConsentTarget = null; // 'storage' | 'camera'
+
+  const permModal    = document.getElementById('mobile-permission-modal');
+  const permAllowBtn = document.getElementById('permission-allow-btn');
+  const permDenyBtn  = document.getElementById('permission-deny-btn');
+
+  let openMobileCameraFlow = null;
+
+  function requestMobilePermission(target) {
+    pendingConsentTarget = target;
+    if (permModal) {
+      permModal.hidden = false;
+    } else if (target === 'storage') {
+      input.click();
+    } else if (openMobileCameraFlow) {
+      openMobileCameraFlow();
+    }
+  }
+
+  // On mobile, ask permission for local storage access before opening file picker
+  input.addEventListener('click', (e) => {
+    if (!isMobileDevice() || mobileConsentGranted) return;
+    e.preventDefault();
+    requestMobilePermission('storage');
+  });
+
+  if (permAllowBtn) {
+    permAllowBtn.addEventListener('click', () => {
+      mobileConsentGranted = true;
+      saveMobileMediaConsent();
+      if (permModal) permModal.hidden = true;
+
+      const target = pendingConsentTarget;
+      pendingConsentTarget = null;
+
+      if (target === 'storage') {
+        input.click();
+      } else if (target === 'camera' && openMobileCameraFlow) {
+        openMobileCameraFlow();
+      }
+    });
+  }
+
+  if (permDenyBtn) {
+    permDenyBtn.addEventListener('click', () => {
+      if (permModal) permModal.hidden = true;
+      pendingConsentTarget = null;
+      showToast('Camera and storage permission is needed to upload on mobile.');
+    });
+  }
+
+  openMobileCameraFlow = initMobileCameraEditor({
+    isConsentGranted: () => mobileConsentGranted,
+    requestConsent: () => requestMobilePermission('camera'),
     onUsePhoto(editedFile) {
       assignFileToInput(editedFile);
       showPreview(editedFile);
@@ -214,10 +288,16 @@ function initUploadZone() {
   });
 }
 
-function initMobileCameraEditor({ onUsePhoto }) {
+function initMobileCameraEditor({ isConsentGranted, requestConsent, onUsePhoto }) {
   const cameraRow    = document.getElementById('mobile-camera-row');
   const cameraBtn    = document.getElementById('camera-capture-btn');
   const cameraInput  = document.getElementById('camera-input');
+  const liveModal    = document.getElementById('live-camera-modal');
+  const cameraVideo  = document.getElementById('camera-video');
+  const cameraSnap   = document.getElementById('camera-snap-btn');
+  const cameraSwitch = document.getElementById('camera-switch-btn');
+  const cameraClose  = document.getElementById('camera-close-btn');
+  const nativeLabel  = document.getElementById('native-camera-label');
   const modal        = document.getElementById('photo-editor-modal');
   const canvas       = document.getElementById('editor-canvas');
   const rotateLeft   = document.getElementById('rotate-left-btn');
@@ -227,12 +307,12 @@ function initMobileCameraEditor({ onUsePhoto }) {
   const usePhotoBtn  = document.getElementById('use-photo-btn');
   const cancelBtn    = document.getElementById('editor-cancel-btn');
 
-  if (!cameraRow || !cameraBtn || !cameraInput || !modal || !canvas) return;
+  if (!cameraRow || !cameraBtn || !cameraInput || !modal || !canvas) return null;
 
   // On desktop/computer, keep drag-and-drop and file picker only (never ask for camera access)
   if (!isMobileDevice()) {
     cameraRow.style.display = 'none';
-    return;
+    return null;
   }
 
   cameraRow.style.display = 'flex';
@@ -247,6 +327,9 @@ function initMobileCameraEditor({ onUsePhoto }) {
   let dragMode = null; // 'move' | 'nw' | 'ne' | 'sw' | 'se'
   let dragStart = { x: 0, y: 0 };
   let cropStart = null;
+  let activeStream = null;
+  let facingMode = 'environment';
+  let lastCaptureSource = 'native'; // 'live' | 'native'
 
   function rotatedDimensions() {
     if (!sourceImg) return { w: 0, h: 0 };
@@ -429,30 +512,129 @@ function initMobileCameraEditor({ onUsePhoto }) {
     stopDrag();
   }
 
+  function stopCameraStream() {
+    if (activeStream) {
+      activeStream.getTracks().forEach((t) => t.stop());
+      activeStream = null;
+    }
+    if (cameraVideo) {
+      cameraVideo.srcObject = null;
+    }
+  }
+
+  function closeLiveCamera() {
+    stopCameraStream();
+    if (liveModal) liveModal.hidden = true;
+  }
+
+  function triggerNativeCamera() {
+    lastCaptureSource = 'native';
+    cameraInput.value = '';
+    cameraInput.click();
+  }
+
+  async function startLiveCamera() {
+    if (!liveModal || !cameraVideo || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      triggerNativeCamera();
+      return;
+    }
+
+    stopCameraStream();
+    try {
+      activeStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: facingMode } },
+        audio: false,
+      });
+      cameraVideo.srcObject = activeStream;
+      liveModal.hidden = false;
+      await cameraVideo.play().catch(() => {});
+    } catch (err) {
+      stopCameraStream();
+      if (liveModal) liveModal.hidden = true;
+      if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+        showToast('Camera permission denied. Allow camera access or use the device camera.');
+      } else {
+        triggerNativeCamera();
+      }
+    }
+  }
+
+  function openCamera() {
+    if (!isConsentGranted()) {
+      requestConsent();
+      return;
+    }
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      startLiveCamera();
+    } else {
+      triggerNativeCamera();
+    }
+  }
+
+  function openPhotoEditorFromImage(img) {
+    sourceImg = img;
+    rotation = 0;
+    resetCrop();
+    modal.hidden = false;
+    renderEditor();
+  }
+
   function openPhotoEditor(file) {
     const reader = new FileReader();
     reader.onload = (ev) => {
       const img = new Image();
-      img.onload = () => {
-        sourceImg = img;
-        rotation = 0;
-        resetCrop();
-        modal.hidden = false;
-        renderEditor();
-      };
+      img.onload = () => openPhotoEditorFromImage(img);
       img.src = ev.target.result;
     };
     reader.readAsDataURL(file);
   }
 
-  cameraBtn.addEventListener('click', () => {
-    cameraInput.value = '';
-    cameraInput.click();
-  });
+  cameraBtn.addEventListener('click', openCamera);
+
+  if (cameraClose) {
+    cameraClose.addEventListener('click', closeLiveCamera);
+  }
+
+  if (nativeLabel) {
+    nativeLabel.addEventListener('click', () => {
+      closeLiveCamera();
+      lastCaptureSource = 'native';
+      cameraInput.value = '';
+    });
+  }
+
+  if (cameraSwitch) {
+    cameraSwitch.addEventListener('click', () => {
+      facingMode = facingMode === 'environment' ? 'user' : 'environment';
+      startLiveCamera();
+    });
+  }
+
+  if (cameraSnap && cameraVideo) {
+    cameraSnap.addEventListener('click', () => {
+      const vw = cameraVideo.videoWidth;
+      const vh = cameraVideo.videoHeight;
+      if (!vw || !vh) {
+        showToast('Camera is still starting. Please wait a moment.');
+        return;
+      }
+      const snapCanvas = document.createElement('canvas');
+      snapCanvas.width = vw;
+      snapCanvas.height = vh;
+      snapCanvas.getContext('2d').drawImage(cameraVideo, 0, 0, vw, vh);
+      const dataUrl = snapCanvas.toDataURL('image/jpeg', 0.92);
+      closeLiveCamera();
+      lastCaptureSource = 'live';
+      const img = new Image();
+      img.onload = () => openPhotoEditorFromImage(img);
+      img.src = dataUrl;
+    });
+  }
 
   cameraInput.addEventListener('change', () => {
     const file = cameraInput.files && cameraInput.files[0];
     if (file) {
+      lastCaptureSource = 'native';
       openPhotoEditor(file);
     }
   });
@@ -486,8 +668,11 @@ function initMobileCameraEditor({ onUsePhoto }) {
   if (retakeBtn) {
     retakeBtn.addEventListener('click', () => {
       closeEditor();
-      cameraInput.value = '';
-      cameraInput.click();
+      if (lastCaptureSource === 'live' && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        startLiveCamera();
+      } else {
+        triggerNativeCamera();
+      }
     });
   }
 
@@ -535,6 +720,8 @@ function initMobileCameraEditor({ onUsePhoto }) {
       }, 'image/jpeg', 0.92);
     });
   }
+
+  return openCamera;
 }
 
 /* ---- Copy Code Button ---- */

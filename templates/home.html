@@ -130,9 +130,9 @@
         <div class="mobile-camera-row" id="mobile-camera-row" style="display:none;">
           <input type="file"
                  id="camera-input"
+                 class="visually-hidden-input"
                  accept="image/*"
-                 capture="environment"
-                 hidden />
+                 capture="environment" />
           <button type="button" class="btn mobile-camera-btn" id="camera-capture-btn">
             Take Photo
           </button>
@@ -182,6 +182,54 @@
     </div>
   </main>
 
+</div>
+
+<!-- Mobile Permission Modal (Camera + Local Storage) -->
+<div class="photo-editor-modal"
+     id="mobile-permission-modal"
+     role="dialog"
+     aria-modal="true"
+     aria-labelledby="permission-modal-title"
+     hidden>
+  <div class="photo-editor-card permission-card">
+    <div class="photo-editor-header">
+      <h2 class="photo-editor-title" id="permission-modal-title">Allow Camera and Storage Access</h2>
+    </div>
+    <p class="permission-desc">
+      PenPix needs permission to access your device camera and local storage (photos and files) so you can capture sketches or choose an existing image.
+    </p>
+    <div class="photo-editor-actions">
+      <button type="button" class="btn" id="permission-deny-btn">Not Now</button>
+      <button type="button" class="btn" id="permission-allow-btn">Allow Access</button>
+    </div>
+  </div>
+</div>
+
+<!-- Mobile Live Camera Viewfinder Modal -->
+<div class="photo-editor-modal"
+     id="live-camera-modal"
+     role="dialog"
+     aria-modal="true"
+     aria-labelledby="camera-modal-title"
+     hidden>
+  <div class="photo-editor-card">
+    <div class="photo-editor-header">
+      <h2 class="photo-editor-title" id="camera-modal-title">Capture Sketch</h2>
+      <button type="button" class="btn editor-close-btn" id="camera-close-btn" aria-label="Close camera">
+        Close
+      </button>
+    </div>
+    <div class="camera-stage">
+      <video id="camera-video" autoplay playsinline muted></video>
+    </div>
+    <div class="photo-editor-toolbar">
+      <button type="button" class="btn" id="camera-switch-btn">Switch Camera</button>
+      <label for="camera-input" class="btn" id="native-camera-label">Device Camera</label>
+    </div>
+    <div class="photo-editor-actions">
+      <button type="button" class="btn" id="camera-snap-btn">Capture Photo</button>
+    </div>
+  </div>
 </div>
 
 <!-- Interactive Crop & Rotate Editor Modal (Mobile Camera Capture) -->
